@@ -3,8 +3,20 @@ import Database from 'better-sqlite3';
 
 const app = express();
 
-app.use(express.json());
+// Allow requests from the React frontend
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', 'http://localhost:3000');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept');
+  res.header('Access-Control-Allow-Methods', 'GET, PUT, OPTIONS');
 
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+
+  next();
+});
+
+app.use(express.json());
 app.get('/', (req, res) => {
   return res.status(200).send({'message': 'SHIPTIVITY API. Read documentation to see API docs'});
 });
@@ -125,7 +137,85 @@ app.put('/api/v1/clients/:id', (req, res) => {
   let clients = db.prepare('select * from clients').all();
   const client = clients.find(client => client.id === id);
 
+
   /* ---------- Update code below ----------*/
+
+  // Validate status
+  if (status !== undefined &&
+      !['backlog', 'in-progress', 'complete'].includes(status)) {
+    return res.status(400).send({
+      message: 'Invalid status provided.',
+      long_message: 'Status can only be backlog, in-progress or complete.',
+    });
+  }
+
+  // Validate priority
+  if (priority !== undefined &&
+      (!Number.isInteger(priority) || priority < 1)) {
+    return res.status(400).send({
+      message: 'Invalid priority provided.',
+      long_message: 'Priority must be a positive integer.',
+    });
+  }
+
+  // Determine the new status
+  const newStatus = status === undefined ? client.status : status;
+
+  // Get clients in the current lane, excluding the moving client
+  const sourceClients = db.prepare(
+    'SELECT * FROM clients WHERE status = ? ORDER BY priority ASC, id ASC'
+  ).all(client.status).filter(c => c.id !== id);
+
+  // Get clients in the destination lane
+  let targetClients;
+
+  if (newStatus === client.status) {
+    targetClients = sourceClients;
+  } else {
+    targetClients = db.prepare(
+      'SELECT * FROM clients WHERE status = ? ORDER BY priority ASC, id ASC'
+    ).all(newStatus);
+  }
+
+  // Determine where the client should be inserted
+  let insertAt;
+
+  if (priority !== undefined) {
+    insertAt = Math.min(priority - 1, targetClients.length);
+  } else {
+    // If status changes without a priority, append to the bottom
+    insertAt = targetClients.length;
+  }
+
+  // Insert the client at the requested position
+  targetClients.splice(insertAt, 0, client);
+
+  // Save all changes together in a database transaction
+  const updateClients = db.transaction(() => {
+
+    // Reorder the previous lane if the client moved out
+    if (newStatus !== client.status) {
+      sourceClients.forEach((c, index) => {
+        db.prepare(
+          'UPDATE clients SET priority = ? WHERE id = ?'
+        ).run(index + 1, c.id);
+      });
+    }
+
+    // Update status and priority for every client in the destination lane
+    targetClients.forEach((c, index) => {
+      db.prepare(
+        'UPDATE clients SET status = ?, priority = ? WHERE id = ?'
+      ).run(newStatus, index + 1, c.id);
+    });
+  });
+
+  updateClients();
+
+  // Return the updated clients
+  clients = db.prepare(
+    'SELECT * FROM clients ORDER BY status, priority'
+  ).all();
 
 
 
